@@ -509,20 +509,61 @@ static BN_ULONG bn_get_bits(const BIGNUM *a, int bitpos)
  * pattern as far as cache lines are concerned.  The following functions are
  * used to transfer a BIGNUM from/to that table.
  */
+static int MOD_EXP_CTIME_COPY_FROM_PREBUF(BIGNUM *b, int top,
+                                          unsigned char *buf, int idx,
+                                          int window);
 
 static int MOD_EXP_CTIME_COPY_TO_PREBUF(const BIGNUM *b, int top,
     unsigned char *buf, int idx,
     int window)
 {
-    int i, j;
-    int width = 1 << window;
     BN_ULONG *table = (BN_ULONG *)buf;
 
     if (top > b->top)
-        top = b->top; /* this works because 'buf' is explicitly
-                       * zeroed */
-    for (i = 0, j = idx; i < top; i++, j += width) {
+        top = b->top;  // this works because 'buf' is explicitly zeroed
+
+    if(window == 5 && sizeof(BN_ULONG) >= 4) {
+      static const int layout[] = {
+         0,
+         1,  2,  4,  8, 16,
+         3,  6, 12, 24, 17,
+         5, 10, 20,  9, 18,
+        19,  7, 14, 28, 25,
+        13, 26, 21, 11, 22,
+        27, 23, 15, 30, 29,
+        31
+      };
+      static const int invLay[] = {
+         0,  1,  2,  6,  3, 11,  7, 17,  4, 14, 12, 24,
+         8, 21, 18, 28,  5, 10, 15, 16, 13, 23, 25, 27,
+         9, 20, 22, 26, 19, 30, 29, 31
+      };
+      BN_ULONG bit = (BN_ULONG)1 << invLay[idx];
+      for(int i = 32; i < sizeof(BN_ULONG) * 8; i *= 2)
+        bit |= bit << i;
+
+      BIGNUM *delta = BN_new();
+      MOD_EXP_CTIME_COPY_FROM_PREBUF(delta, top, buf, idx, window);
+      for(int i = 0; i < top; ++i)
+        delta->d[i] ^= b->d[i];
+
+      BN_ULONG d;
+      for(int i = 0; i < top * 32; ++i) {
+        if(!(i & 31))
+          d = delta->d[i / 32];
+
+        table[i] ^= d & bit;
+        if(bit & 1 << 13 - 1)
+          bit <<= 19;
+        else
+          bit >>= 13;
+      }
+    }
+    else {
+      int width = 1 << window;
+      for (int i = 0, j = idx; i < top; i++, j += width) {
         table[j] = b->d[i];
+      }
     }
 
     return 1;
@@ -557,7 +598,31 @@ static int MOD_EXP_CTIME_COPY_FROM_PREBUF(BIGNUM *b, int top,
 
             b->d[i] = acc;
         }
-    } else {
+    }
+    else if(window == 5 && sizeof(BN_ULONG) >= 4) {
+      BN_ULONG xx = idx | idx << 5;
+      BN_ULONG xxxx = xx | xx << 10;
+      BN_ULONG key = 1 | idx << 1;            //  0,  1,  2,  4,  8, 16
+      key |= 31 << 6 & (key & xx) << 5;           //  3,  6, 12, 24, 17
+      key |= 31 << 11 & key << 10 & xx << 9;      //  5, 10, 20,  9, 18
+      // key |= 31 << 16 & key << 10 & xx << 12;  // 19,  7, 14, 28, 25
+      // key |= 31 << 21 & key << 10 & xx << 17;  // 13, 26, 21, 11, 22
+      key |= 1023 << 16 & key << 10 & xxxx << 12; // ^^
+      key |= 31 << 26 & key << 10 & xx << 24;     // 27, 23, 15, 30, 29
+      key |= 1 << 31 & key << 5 & xx << 28;       // 31
+      for(int i = 32; i < sizeof(BN_ULONG) * 8; i *= 2)
+        key |= key << i;
+
+      BN_ULONG acc = 0;
+      for(int i = 0; i < top * 32;) {
+        acc ^= key & table[i];
+        key = key >> 13 | key << 19;
+
+        if(!(++i & 31))
+          b->d[i / 32 - 1] = acc | (acc = 0);
+      }
+    }
+    else {
         int xstride = 1 << (window - 2);
         BN_ULONG y0, y1, y2, y3;
 
