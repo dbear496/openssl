@@ -505,85 +505,53 @@ static BN_ULONG bn_get_bits(const BIGNUM *a, int bitpos)
 
 /*
  * BN_mod_exp_mont_consttime() stores the precomputed powers in a specific
- * layout so that accessing any of these table values shows the same access
+ * form so that accessing any of these table values shows the same access
  * pattern as far as cache lines are concerned.  The following functions are
  * used to transfer a BIGNUM from/to that table.
+ *
+ * The classical scatter-gather implementation, though hardened against cache
+ * side-channel attacks, is likely vulnerable to physical side-channel attacks
+ * similar to the vulnerability reported in Nonce@Once due to isolating secret
+ * boolean values and repeat use of large secret bitmasks. Specifically, the
+ * element mask variables, which are 64-bit all-one or all-zero values, likely
+ * leak the secret index to physical side-channels. This implements an algorithm
+ * that accomplishes a similar purpose as scatter-gather but that avoids
+ * isolating secret values into variables with low entropy. Instead, secret bits
+ * are always processed in groups of at least the window size during
+ * intermediate operations.
+ *
+ * Instead of accessing an array to retreive values, this algorithm models a
+ * parameterized function `f(P)(x) = r`, where `P` is a 2^n-bit parameter
+ * vector, `x` is the n-bit secret "index", and `r` is a 1-bit result.
+ * Conceptually, this function is like a 2^n-term polynomial of x where P are
+ * the coefficients, AND is the multiplicative operator, and XOR is the additive
+ * operator. In each term, a unique bit of P is ANDed with a unique set of the
+ * bits of x. Thus a term of the function might appear like
+ * `... ^ (P_11 & x_0 & x_2 & x_3) ^ ...`. Importantly, ANDing unique sets of
+ * bits of x can be computed in bulk with some clever bit-shifting without ever
+ * isolating single bits. And since XOR is commutative, computation of many
+ * f(P)(x) can be pipelined so that a full BN_ULONG result is computed at once.
+ *
+ * It is simple to show that given any function g(x): {0,1}^n -> {0,1}, there
+ * exists some P such that f(P)(x) = g(x). First, assume no such P exists.
+ * Notice there are 2^n possible functions, f(P), and 2^n possible parameters,
+ * P. Therefore, since there is no P such that f(P) = g, then there must exist
+ * two distinct parameters, A and B, such that f(A) = f(B). Therefore,
+ * 0 = f(A) ^ f(B) = f(A ^ B) because of the construction of f. Since
+ * f(A ^ B)(x) = 0 must hold for all x, this implies A ^ B = {0}^n because of
+ * the construction of f. So A = B, and the assumption must be false. Therefore,
+ * P must exist such that f(P) = g.
+ *
+ * MOD_EXP_CTIME_COPY_TO_PREBUF implements a method for incrementally computing
+ * P when given each desired input/output pair.
+ *
+ * The algorithm will also work if OR is used as the multiplicative operator
+ * instead of AND by De Morgan's Law. And I hypothesize this might very very
+ * slightly reduce physical side-channel leakage. However, this would
+ * make the shift matrices less intuitive to reason about, it would require
+ * one-initializing the parameter table, and it would require writing the table
+ * in reverse. So overall, using AND is the better choice.
  */
-static int MOD_EXP_CTIME_COPY_FROM_PREBUF(BIGNUM *b, int top,
-                                          unsigned char *buf, int idx,
-                                          int window);
-
-static int MOD_EXP_CTIME_COPY_TO_PREBUF(const BIGNUM *b, int top,
-    unsigned char *buf, int idx,
-    int window)
-{
-    BN_ULONG *table = (BN_ULONG *)buf;
-    int width = 1 << window;
-
-    if(window <= 6 && sizeof(BN_ULONG) * 8 >= width) {
-      // This algorithm avoids isolating individual bits of the private key to
-      // increase confusion for physical side-channel attacks.
-      // This is an optimized version of writing to the table that assumes it
-      // was zero-initialized and elements are written in-order.
-
-      static const short layout[] = {
-        // window == 1
-         0,  1,
-        // window == 2
-         0,  1,  2,  3,
-        // window == 3
-         0,  1,  2,  4,  3,  6,  5,  7,
-        // window == 4
-         0,  1,  2,  5,  3,  9,  6, 11,  4,  8, 10, 14,
-         7, 13, 12, 15,
-        // window == 5
-         0,  1,  2,  6,  3, 11,  7, 16,  4, 14, 12, 24,
-         8, 21, 17, 26,  5, 10, 15, 20, 13, 23, 25, 30,
-         9, 19, 22, 29, 18, 28, 27, 31,
-        // window == 6
-         0,  1,  2,  7,  3, 13,  8, 19,  4, 25, 14, 28,
-         9, 34, 20, 40,  5, 17, 26, 38, 15, 46, 29, 48,
-        10, 31, 35, 55, 21, 50, 41, 58,  6, 12, 18, 24,
-        27, 33, 39, 45, 16, 37, 47, 53, 30, 54, 49, 57,
-        11, 23, 32, 44, 36, 52, 56, 62, 22, 43, 51, 61,
-        42, 60, 59, 63,
-      };
-      BN_ULONG bit = (BN_ULONG)1 << layout[width - 2 + idx];
-      for(int i = width; i < sizeof(BN_ULONG) * 8; i *= 2)
-        bit |= bit << i;
-
-      BIGNUM *delta = BN_new();
-      if(!delta) return 0;
-      if(!MOD_EXP_CTIME_COPY_FROM_PREBUF(delta, top, buf, idx, window))
-        return 0;
-      for(int i = 0; i < b->top; ++i)
-        delta->d[i] ^= b->d[i];
-
-      BN_ULONG d;
-      for(int i = 0; i < top << window; ++i) {
-        if(!(i & width - 1))
-          d = delta->d[i >> window];
-
-        table[i] ^= d & bit;
-        bit = bit >> (width / 2 - 1) | bit << (width / 2 + 1);
-      }
-
-      BN_free(delta);
-    }
-    else {
-      // fallback to standard scatter-gather
-
-      if (top > b->top)
-        top = b->top;  // this works because 'buf' is explicitly zeroed
-
-      for (int i = 0, j = idx; i < top; i++, j += width) {
-        table[j] = b->d[i];
-      }
-    }
-
-    return 1;
-}
-
 static int MOD_EXP_CTIME_COPY_FROM_PREBUF(BIGNUM *b, int top,
     unsigned char *buf, int idx,
     int window)
@@ -604,15 +572,40 @@ static int MOD_EXP_CTIME_COPY_FROM_PREBUF(BIGNUM *b, int top,
         key |= (BN_ULONG)1 << 7 & key << 3 & xx << 5;
       }
       else if(window == 4) {
+        // (0   ) 0 -> ( 1)  1  2  4  8
+        // (01  ) 1 -> ( 5)  3  6 12  9
+        // (0 2 ) 2 -> ( 9)        5 10
+        // (012 )   -> (11)  7 14 13 11
+        // (0123) 3 -> (15) 15
         key |= (BN_ULONG)63 << 9 & key << 6 & xx << 5;
         key |= (BN_ULONG)1 << 15 & key << 4 & xx << 12;
       }
       else if(window == 5) {
+        // (0    ) 0 -> ( 1)  1  2  4  8 16
+        // (01   ) 1 -> ( 6)  3  6 12 24 17
+        // (0 2  ) 2 -> (11)  5 10 20  9 18
+        // (012  )   -> (16)  7 14 28 25 19
+        // (0 23 ) 3 -> (21) 13 26 21 11 22
+        // (0123 )   -> (26) 15 30 29 27 23
+        // (01234) 4 -> (31) 31
         key |= (BN_ULONG)1023 << 11 & key << 10 & xx << 9;
         key |= (BN_ULONG)1023 << 21 & key << 10 & xx << 18;
         key |= (BN_ULONG)1 << 31 & key << 5 & xx << 27;
       }
       else if(window == 6) {
+        // (0     ) 0 -> ( 1)  1  2  4  8 16 32
+        // (01    ) 1 -> ( 7)  3  6 12 24 48 33
+        // (0 2   ) 2 -> (13)  5 10 20 40 17 34
+        // (012   )   -> (19)  7 14 28 56 49 35
+        // (0  3  ) 3 -> (25)           9 18 36
+        // (01 3  )   -> (28) 11 22 44 25 50 37
+        // (0 23  )   -> (34) 13 26 52 41 19 38
+        // (0123  )   -> (40) 15 30 60 57 51 39
+        // (0 2 4 ) 4 -> (46)             21 42
+        // (012 4 )   -> (48) 23 46 29 58 53 43
+        // (0 23 5) 5 -> (54)          45 27 54
+        // (0123 5)   -> (57) 47 31 62 61 59 55
+        // (012345) 4 -> (63) 63
         key |= (BN_ULONG)4095 << 13 & key << 12 & xx << 11;
         key |= ((BN_ULONG)1<<21)-1 << 25 & key << 21 & xx << 25;
         key |= (BN_ULONG)255 << 46 & key << 29 & xx << 38;
@@ -674,6 +667,81 @@ static int MOD_EXP_CTIME_COPY_FROM_PREBUF(BIGNUM *b, int top,
 
     b->top = top;
     b->flags |= BN_FLG_FIXED_TOP;
+    return 1;
+}
+
+static int MOD_EXP_CTIME_COPY_TO_PREBUF(const BIGNUM *b, int top,
+    unsigned char *buf, int idx,
+    int window)
+{
+    BN_ULONG *table = (BN_ULONG *)buf;
+    int width = 1 << window;
+
+    if(window <= 6 && sizeof(BN_ULONG) * 8 >= width) {
+      // This is an optimized version of writing the table that assumes it was
+      // zero-initialized and elements are written in-order. It works by the
+      // fact that each successive element will activate exactly one new term in
+      // the function that was not active for any previous element. The function
+      // is evaluated for the current element, and the parameter corresponding
+      // to that term is flipped if and only if the result was wrong. This will
+      // correct the current element without affecting previously written
+      // elements.
+
+      static const short layout[] = {
+        // window == 1
+         0,  1,
+        // window == 2
+         0,  1,  2,  3,
+        // window == 3
+         0,  1,  2,  4,  3,  6,  5,  7,
+        // window == 4
+         0,  1,  2,  5,  3,  9,  6, 11,  4,  8, 10, 14,
+         7, 13, 12, 15,
+        // window == 5
+         0,  1,  2,  6,  3, 11,  7, 16,  4, 14, 12, 24,
+         8, 21, 17, 26,  5, 10, 15, 20, 13, 23, 25, 30,
+         9, 19, 22, 29, 18, 28, 27, 31,
+        // window == 6
+         0,  1,  2,  7,  3, 13,  8, 19,  4, 25, 14, 28,
+         9, 34, 20, 40,  5, 17, 26, 38, 15, 46, 29, 48,
+        10, 31, 35, 55, 21, 50, 41, 58,  6, 12, 18, 24,
+        27, 33, 39, 45, 16, 37, 47, 53, 30, 54, 49, 57,
+        11, 23, 32, 44, 36, 52, 56, 62, 22, 43, 51, 61,
+        42, 60, 59, 63,
+      };
+      BN_ULONG bit = (BN_ULONG)1 << layout[width - 2 + idx];
+      for(int i = width; i < sizeof(BN_ULONG) * 8; i *= 2)
+        bit |= bit << i;
+
+      BIGNUM *delta = BN_new();
+      if(!delta) return 0;
+      if(!MOD_EXP_CTIME_COPY_FROM_PREBUF(delta, top, buf, idx, window))
+        return 0;
+      for(int i = 0; i < b->top; ++i)
+        delta->d[i] ^= b->d[i];
+
+      BN_ULONG d;
+      for(int i = 0; i < top << window; ++i) {
+        if(!(i & width - 1))
+          d = delta->d[i >> window];
+
+        table[i] ^= d & bit;
+        bit = bit >> (width / 2 - 1) | bit << (width / 2 + 1);
+      }
+
+      BN_free(delta);
+    }
+    else {
+      // fallback to standard scatter-gather
+
+      if (top > b->top)
+        top = b->top;  // this works because 'buf' is explicitly zeroed
+
+      for (int i = 0, j = idx; i < top; i++, j += width) {
+        table[j] = b->d[i];
+      }
+    }
+
     return 1;
 }
 

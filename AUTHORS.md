@@ -22,6 +22,7 @@ Individuals
  * Ben Kaduk
  * Bernd Edlinger
  * Bodo Möller
+ * David Bears
  * David Benjamin
  * David von Oheimb
  * Dmitry Belyavskiy (Дмитрий Белявский)
