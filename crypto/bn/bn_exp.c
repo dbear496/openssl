@@ -518,49 +518,64 @@ static int MOD_EXP_CTIME_COPY_TO_PREBUF(const BIGNUM *b, int top,
     int window)
 {
     BN_ULONG *table = (BN_ULONG *)buf;
+    int width = 1 << window;
 
-    if (top > b->top)
-        top = b->top;  // this works because 'buf' is explicitly zeroed
+    if(window <= 6 && sizeof(BN_ULONG) * 8 >= width) {
+      // This algorithm avoids isolating individual bits of the private key to
+      // increase confusion for physical side-channel attacks.
+      // This is an optimized version of writing to the table that assumes it
+      // was zero-initialized and elements are written in-order.
 
-    if(window == 5 && sizeof(BN_ULONG) >= 4) {
-      static const int layout[] = {
-         0,
-         1,  2,  4,  8, 16,
-         3,  6, 12, 24, 17,
-         5, 10, 20,  9, 18,
-        19,  7, 14, 28, 25,
-        13, 26, 21, 11, 22,
-        27, 23, 15, 30, 29,
-        31
+      static const short layout[] = {
+        // window == 1
+         0,  1,
+        // window == 2
+         0,  1,  2,  3,
+        // window == 3
+         0,  1,  2,  4,  3,  6,  5,  7,
+        // window == 4
+         0,  1,  2,  5,  3,  9,  6, 11,  4,  8, 10, 14,
+         7, 13, 12, 15,
+        // window == 5
+         0,  1,  2,  6,  3, 11,  7, 16,  4, 14, 12, 24,
+         8, 21, 17, 26,  5, 10, 15, 20, 13, 23, 25, 30,
+         9, 19, 22, 29, 18, 28, 27, 31,
+        // window == 6
+         0,  1,  2,  7,  3, 13,  8, 19,  4, 25, 14, 28,
+         9, 34, 20, 40,  5, 17, 26, 38, 15, 46, 29, 48,
+        10, 31, 35, 55, 21, 50, 41, 58,  6, 12, 18, 24,
+        27, 33, 39, 45, 16, 37, 47, 53, 30, 54, 49, 57,
+        11, 23, 32, 44, 36, 52, 56, 62, 22, 43, 51, 61,
+        42, 60, 59, 63,
       };
-      static const int invLay[] = {
-         0,  1,  2,  6,  3, 11,  7, 17,  4, 14, 12, 24,
-         8, 21, 18, 28,  5, 10, 15, 16, 13, 23, 25, 27,
-         9, 20, 22, 26, 19, 30, 29, 31
-      };
-      BN_ULONG bit = (BN_ULONG)1 << invLay[idx];
-      for(int i = 32; i < sizeof(BN_ULONG) * 8; i *= 2)
+      BN_ULONG bit = (BN_ULONG)1 << layout[width - 2 + idx];
+      for(int i = width; i < sizeof(BN_ULONG) * 8; i *= 2)
         bit |= bit << i;
 
       BIGNUM *delta = BN_new();
-      MOD_EXP_CTIME_COPY_FROM_PREBUF(delta, top, buf, idx, window);
-      for(int i = 0; i < top; ++i)
+      if(!delta) return 0;
+      if(!MOD_EXP_CTIME_COPY_FROM_PREBUF(delta, top, buf, idx, window))
+        return 0;
+      for(int i = 0; i < b->top; ++i)
         delta->d[i] ^= b->d[i];
 
       BN_ULONG d;
-      for(int i = 0; i < top * 32; ++i) {
-        if(!(i & 31))
-          d = delta->d[i / 32];
+      for(int i = 0; i < top << window; ++i) {
+        if(!(i & width - 1))
+          d = delta->d[i >> window];
 
         table[i] ^= d & bit;
-        if(bit & 1 << 13 - 1)
-          bit <<= 19;
-        else
-          bit >>= 13;
+        bit = bit >> (width / 2 - 1) | bit << (width / 2 + 1);
       }
+
+      BN_free(delta);
     }
     else {
-      int width = 1 << window;
+      // fallback to standard scatter-gather
+
+      if (top > b->top)
+        top = b->top;  // this works because 'buf' is explicitly zeroed
+
       for (int i = 0, j = idx; i < top; i++, j += width) {
         table[j] = b->d[i];
       }
@@ -573,56 +588,66 @@ static int MOD_EXP_CTIME_COPY_FROM_PREBUF(BIGNUM *b, int top,
     unsigned char *buf, int idx,
     int window)
 {
-    int i, j;
-    int width = 1 << window;
-    /*
-     * We declare table 'volatile' in order to discourage compiler
-     * from reordering loads from the table. Concern is that if
-     * reordered in specific manner loads might give away the
-     * information we are trying to conceal. Some would argue that
-     * compiler can reorder them anyway, but it can as well be
-     * argued that doing so would be violation of standard...
-     */
-    volatile BN_ULONG *table = (volatile BN_ULONG *)buf;
-
     if (bn_wexpand(b, top) == NULL)
         return 0;
 
-    if (window <= 3) {
-        for (i = 0; i < top; i++, table += width) {
-            BN_ULONG acc = 0;
+    if(window <= 6 && sizeof(BN_ULONG) * 8 >= 1 << window) {
+      BN_ULONG *table = (BN_ULONG *)buf;
+      int width = 1 << window;
 
-            for (j = 0; j < width; j++) {
-                acc |= table[j] & value_barrier_bn((BN_ULONG)0 - (constant_time_eq_int(j, idx) & 1));
-            }
-
-            b->d[i] = acc;
-        }
-    }
-    else if(window == 5 && sizeof(BN_ULONG) >= 4) {
-      BN_ULONG xx = idx | idx << 5;
-      BN_ULONG xxxx = xx | xx << 10;
-      BN_ULONG key = 1 | idx << 1;            //  0,  1,  2,  4,  8, 16
-      key |= 31 << 6 & (key & xx) << 5;           //  3,  6, 12, 24, 17
-      key |= 31 << 11 & key << 10 & xx << 9;      //  5, 10, 20,  9, 18
-      // key |= 31 << 16 & key << 10 & xx << 12;  // 19,  7, 14, 28, 25
-      // key |= 31 << 21 & key << 10 & xx << 17;  // 13, 26, 21, 11, 22
-      key |= 1023 << 16 & key << 10 & xxxx << 12; // ^^
-      key |= 31 << 26 & key << 10 & xx << 24;     // 27, 23, 15, 30, 29
-      key |= 1 << 31 & key << 5 & xx << 28;       // 31
-      for(int i = 32; i < sizeof(BN_ULONG) * 8; i *= 2)
+      BN_ULONG xx = idx | idx << window;
+      xx = xx | xx << (window * 2);
+      BN_ULONG key = 1 | idx << 1;
+      if(window != 1)
+        key |= (BN_ULONG)width - 1 << window + 1 & (key & xx) << window;
+      if(window == 3) {
+        key |= (BN_ULONG)1 << 7 & key << 3 & xx << 5;
+      }
+      else if(window == 4) {
+        key |= (BN_ULONG)63 << 9 & key << 6 & xx << 5;
+        key |= (BN_ULONG)1 << 15 & key << 4 & xx << 12;
+      }
+      else if(window == 5) {
+        key |= (BN_ULONG)1023 << 11 & key << 10 & xx << 9;
+        key |= (BN_ULONG)1023 << 21 & key << 10 & xx << 18;
+        key |= (BN_ULONG)1 << 31 & key << 5 & xx << 27;
+      }
+      else if(window == 6) {
+        key |= (BN_ULONG)4095 << 13 & key << 12 & xx << 11;
+        key |= ((BN_ULONG)1<<21)-1 << 25 & key << 21 & xx << 25;
+        key |= (BN_ULONG)255 << 46 & key << 29 & xx << 38;
+        key |= (BN_ULONG)511 << 54 & key << 17 & xx << 46;
+        key |= (BN_ULONG)1 << 63 & key << 6 & xx << 59;
+      }
+      for(int i = width; i < sizeof(BN_ULONG) * 8; i *= 2)
         key |= key << i;
 
       BN_ULONG acc = 0;
-      for(int i = 0; i < top * 32;) {
+      for(int i = 0; i < top << window;) {
         acc ^= key & table[i];
-        key = key >> 13 | key << 19;
+        key = key >> (width / 2 - 1) | key << (width / 2 + 1);
 
-        if(!(++i & 31))
-          b->d[i / 32 - 1] = acc | (acc = 0);
+        if(!(++i & (1 << window) - 1)) {
+          b->d[(i >> window) - 1] = acc;
+          acc = 0;
+        }
       }
     }
     else {
+        // fallback to standard scatter-gather
+
+        int i, j;
+        int width = 1 << window;
+        /*
+         * We declare table 'volatile' in order to discourage compiler
+         * from reordering loads from the table. Concern is that if
+         * reordered in specific manner loads might give away the
+         * information we are trying to conceal. Some would argue that
+         * compiler can reorder them anyway, but it can as well be
+         * argued that doing so would be violation of standard...
+         */
+        volatile BN_ULONG *table = (volatile BN_ULONG *)buf;
+
         int xstride = 1 << (window - 2);
         BN_ULONG y0, y1, y2, y3;
 
